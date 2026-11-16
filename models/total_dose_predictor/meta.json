@@ -1,0 +1,18 @@
+{
+  "feature_cols": [
+    "total_body_volume_cm3",
+    "mean_body_hu",
+    "max_organ_volume",
+    "n_organs_segmented",
+    "kvp",
+    "mas",
+    "tube_current",
+    "exposure_time_ms",
+    "scan_length_cm",
+    "pitch",
+    "slice_thickness",
+    "phase_venous",
+    "energy_proxy",
+    "dose_length_product_proxy"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "effective_dose_mae": 0.054183788620966684,
+  "effective_dose_r2": 0.9547885140729739,
+  "mean_dose_mae": 0.05763695850383884,
+  "mean_dose_r2": 0.9684081296210876,
+  "n_patients": 73
+}

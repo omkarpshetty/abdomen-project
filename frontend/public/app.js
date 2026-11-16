@@ -86,18 +86,33 @@ async function pollStatus(jobId) {
 
             updateProgress(data.progress, data.message);
 
+            // Display logs if available
+            if (data.logs) {
+                const logsDiv = document.getElementById('processingLogs');
+                if (logsDiv) {
+                    logsDiv.innerHTML = '<pre style="max-height: 300px; overflow-y: auto; background: #1a1a1a; color: #0f0; padding: 10px; border-radius: 4px; font-size: 0.85rem; font-family: monospace;">' +
+                                       data.logs.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre>';
+                }
+            }
+
             if (data.status === 'completed') {
                 clearInterval(interval);
                 await loadResults(jobId);
             } else if (data.status === 'failed') {
                 clearInterval(interval);
-                throw new Error(data.message);
+                // Show error in frontend
+                const logsDiv = document.getElementById('processingLogs');
+                if (logsDiv && data.logs) {
+                    logsDiv.innerHTML = '<div style="background: #8B0000; color: #fff; padding: 15px; border-radius: 4px; margin-top: 10px;"><strong>ERROR:</strong><pre style="margin-top: 10px; overflow-y: auto; max-height: 400px; background: #1a1a1a; color: #ff6b6b; padding: 10px;">' +
+                                       data.logs.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</pre></div>';
+                }
+                throw new Error(data.message || 'Processing failed');
             }
         } catch (error) {
             clearInterval(interval);
             console.error('Status polling error:', error);
-            alert('Error: ' + error.message);
-            reset();
+            document.getElementById('statusText').style.color = '#ff4444';
+            document.getElementById('statusText').textContent = 'Error: ' + error.message;
         }
     }, 2000);
 }

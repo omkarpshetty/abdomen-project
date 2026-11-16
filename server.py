@@ -48,10 +48,20 @@ def upload():
     dicom_dir = os.path.join(temp_dir, 'dicoms')
     os.makedirs(dicom_dir, exist_ok=True)
 
-    # Save files
+    # Save files - handle nested folder structures
+    saved_count = 0
     for file in files:
-        if file.filename.endswith('.dcm'):
-            file.save(os.path.join(dicom_dir, file.filename))
+        if file.filename and file.filename.endswith('.dcm'):
+            # Get just the base filename, ignore folder structure
+            base_filename = os.path.basename(file.filename)
+            # Create safe filename
+            safe_filename = base_filename.replace('/', '_').replace('\\', '_')
+            filepath = os.path.join(dicom_dir, safe_filename)
+            file.save(filepath)
+            saved_count += 1
+
+    if saved_count == 0:
+        return jsonify({'error': 'No valid DICOM files found'}), 400
 
     jobs[job_id] = {
         'status': 'uploaded',
@@ -61,7 +71,7 @@ def upload():
         'dicom_dir': dicom_dir
     }
 
-    return jsonify({'job_id': job_id, 'files_uploaded': len(files)})
+    return jsonify({'job_id': job_id, 'files_uploaded': saved_count})
 
 @app.route('/api/process/<job_id>', methods=['POST'])
 def process(job_id):
@@ -85,28 +95,39 @@ def process(job_id):
     return jsonify({'status': 'started'})
 
 def run_processing(job_id, with_dose):
-    """Run the ai_dose_system.py processing"""
+    """Run the main.py processing with dose estimation"""
     job = jobs[job_id]
     output_dir = os.path.join(job['temp_dir'], 'output')
+    job['logs'] = ''
 
     try:
         # Update status
         job['progress'] = 30
         job['message'] = 'Running TotalSegmentator and AI dose prediction...'
 
-        # Run ai_dose_system.py
+        # Build command
         cmd = [
-            'python', 'ai_dose_system.py',
+            'python', 'main.py',
             '--dicom-dir', job['dicom_dir'],
-            '--output', output_dir,
-            '--fast'
+            '--out', output_dir,
+            '--fast',
+            '--device', 'cpu'
         ]
 
+        if with_dose:
+            cmd.append('--with-dose')
+            cmd.extend(['--model-dir', 'trained_models'])
+
+        # Run
         result = subprocess.run(cmd, capture_output=True, text=True)
+
+        # Capture output
+        output_text = result.stdout + '\n' + result.stderr
+        job['logs'] = output_text
 
         if result.returncode != 0:
             job['status'] = 'failed'
-            job['message'] = f'Processing failed: {result.stderr}'
+            job['message'] = f'Processing failed'
             return
 
         job['progress'] = 100
@@ -120,6 +141,7 @@ def run_processing(job_id, with_dose):
     except Exception as e:
         job['status'] = 'failed'
         job['message'] = str(e)
+        job['logs'] = str(e)
 
 def load_job_results(job_id):
     """Load results from output directory"""
@@ -157,7 +179,8 @@ def status(job_id):
         'job_id': job_id,
         'status': job['status'],
         'progress': job['progress'],
-        'message': job['message']
+        'message': job['message'],
+        'logs': job.get('logs', '')
     })
 
 @app.route('/api/results/<job_id>')
