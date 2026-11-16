@@ -6,13 +6,13 @@ End-to-end pipeline:
 
 Usage:
     python main.py --dicom-dir ./data/exported_series --out ./outputs/run1 --fast
-    python main.py --dicom-dir ./data/exported_series --out ./outputs/run1 --fast --with-dose --model-dir ../models
+    python main.py --dicom-dir ./data/exported_series --out ./outputs/run1 --fast --with-dose
 
 Add --fast for a quicker, lower-resolution segmentation pass (3mm model
 instead of 1.5mm) -- recommended for annotation/overlay use since it's
 visually near-identical but much faster.
 
-Add --with-dose to enable AI dose estimation using your trained ensemble models.
+Add --with-dose to enable dose estimation from organ segmentation masks.
 """
 import os
 import sys
@@ -20,205 +20,13 @@ import argparse
 import json
 
 from src.dicom_io import load_dicom_series, dicom_folder_to_nifti
+from dose_estimation import calculate_organ_doses, save_dose_results
 from src.segment import (
     run_totalsegmentator, load_masks, merge_masks,
     derive_air_mask, derive_body_mask, get_bone_classes,
 )
 from src.label_mapping import AUTO_LABEL_MAP, MANUAL_ONLY_ORGANS
 from src.annotate import save_annotated_series
-
-
-def calculate_doses_with_ensemble(organ_masks, volume_hu, dicom_slices, model_dir):
-    """
-    Calculate organ doses using your trained ensemble models.
-
-    Args:
-        organ_masks: Dict of organ name -> boolean mask
-        volume_hu: CT volume in Hounsfield Units
-        dicom_slices: List of DICOM slice objects
-        model_dir: Path to your trained models directory
-
-    Returns:
-        Dict with dose estimation results
-    """
-    print("\n[DOSE ESTIMATION] Loading AI models...")
-
-    # Import your ensemble model
-    sys.path.insert(0, os.path.dirname(model_dir))
-    try:
-        from models.ensemble_dose_predictor import EnsembleDosePredictor
-    except ImportError:
-        print("[ERROR] Could not import ensemble_dose_predictor from models/")
-        print(f"       Make sure {model_dir} contains ensemble_dose_predictor.py")
-        return None
-
-    # Load trained model
-    try:
-        predictor = EnsembleDosePredictor.load(model_dir, device='cpu')
-        print(f"[OK] Loaded ensemble model from {model_dir}")
-    except Exception as e:
-        print(f"[ERROR] Could not load model: {e}")
-        return None
-
-    # Extract scan parameters from DICOM
-    first_slice = dicom_slices[0]
-    kvp = float(getattr(first_slice, 'KVP', 120.0))
-
-    # Try to get CTDIvol from DICOM metadata
-    ctdivol_mgy = 10.0  # Default fallback
-    if hasattr(first_slice, 'CTDIvol'):
-        ctdivol_mgy = float(first_slice.CTDIvol)
-    elif hasattr(first_slice, 'Exposure'):
-        # Rough estimation if CTDIvol not available
-        exposure = float(first_slice.Exposure)
-        ctdivol_mgy = exposure * 0.01
-
-    num_slices = len(dicom_slices)
-    slice_thickness = float(getattr(first_slice, 'SliceThickness', 5.0))
-
-    print(f"[SCAN] kVp: {kvp:.0f}, CTDIvol: {ctdivol_mgy:.2f} mGy, Slices: {num_slices}")
-
-    # Calculate organ features and prepare for AI prediction
-    import pandas as pd
-    import numpy as np
-
-    feature_list = []
-    organ_names = []
-
-    for organ_name, mask in organ_masks.items():
-        if mask is None or not mask.any():
-            continue
-
-        # Calculate volume
-        voxel_spacing = [slice_thickness, 1.0, 1.0]  # Assuming 1mm in-plane
-        voxel_volume_mm3 = np.prod(voxel_spacing)
-        volume_cm3 = np.sum(mask) * voxel_volume_mm3 / 1000.0
-
-        # Calculate HU statistics
-        organ_hu = volume_hu[mask]
-        mean_hu = float(np.mean(organ_hu))
-        median_hu = float(np.median(organ_hu))
-        std_hu = float(np.std(organ_hu))
-
-        # Calculate distance from isocenter (simplified)
-        z_coords = np.where(mask.any(axis=(1, 2)))[0]
-        if len(z_coords) == 0:
-            continue
-        z_center = (z_coords.min() + z_coords.max()) / 2.0
-        distance_from_isocenter_mm = abs(z_center - num_slices / 2.0) * slice_thickness
-
-        # Calculate compactness
-        surface_area = np.sum(mask[:-1,:,:] != mask[1:,:,:]) + \
-                      np.sum(mask[:,:-1,:] != mask[:,1:,:]) + \
-                      np.sum(mask[:,:,:-1] != mask[:,:,1:])
-        volume_voxels = np.sum(mask)
-        compactness = (36 * np.pi * volume_voxels**2) / (surface_area**3) if surface_area > 0 else 0.0
-
-        feature_list.append({
-            'organ': organ_name,
-            'volume_cm3': volume_cm3,
-            'mean_hu': mean_hu,
-            'median_hu': median_hu,
-            'std_hu': std_hu,
-            'distance_from_isocenter_mm': distance_from_isocenter_mm,
-            'compactness': compactness,
-            'kvp': kvp,
-            'ctdivol_mgy': ctdivol_mgy,
-            'num_slices': num_slices,
-            'slice_thickness_mm': slice_thickness
-        })
-        organ_names.append(organ_name)
-
-    if not feature_list:
-        print("[WARNING] No organs detected for dose calculation")
-        return None
-
-    # Predict doses
-    print(f"\n[AI] Predicting doses for {len(feature_list)} organs...")
-    df = pd.DataFrame(feature_list)
-
-    try:
-        predictions = predictor.predict(df)
-
-        # Organize results
-        organ_doses = {}
-        total_effective_dose = 0.0
-
-        # ICRP tissue weighting factors
-        tissue_weights = {
-            'LIVER': 0.04, 'SPLEEN': 0.04, 'KIDNEYS': 0.015, 'STOMACH': 0.12,
-            'PANCREAS': 0.04, 'GALL BLADDER': 0.04, 'HEART': 0.04,
-            'LUNGS': 0.12, 'BONES': 0.12, 'MUSCLE': 0.04, 'BOWEL': 0.12,
-            'URINARY BLADDER': 0.04, 'PROSTATE': 0.08, 'UTERUS': 0.08,
-            'VESSELS': 0.04, 'SPINAL CORD': 0.04, 'FAT': 0.04, 'AIR': 0.0
-        }
-
-        for i, organ_name in enumerate(organ_names):
-            absorbed_dose_mgy = float(predictions[i])
-            tissue_weight = tissue_weights.get(organ_name, 0.04)
-            effective_dose_msv = absorbed_dose_mgy * tissue_weight
-
-            organ_doses[organ_name] = {
-                'absorbed_dose_mgy': absorbed_dose_mgy,
-                'effective_dose_msv': effective_dose_msv,
-                'tissue_weight': tissue_weight,
-                'volume_cm3': feature_list[i]['volume_cm3'],
-                'mean_hu': feature_list[i]['mean_hu']
-            }
-
-            total_effective_dose += effective_dose_msv
-
-        # Sort by dose
-        organ_doses = dict(sorted(organ_doses.items(),
-                                 key=lambda x: x[1]['absorbed_dose_mgy'],
-                                 reverse=True))
-
-        # Calculate risk category
-        if total_effective_dose < 1.0:
-            risk_category = "Minimal Risk"
-        elif total_effective_dose < 10.0:
-            risk_category = "Low Risk"
-        elif total_effective_dose < 50.0:
-            risk_category = "Moderate Risk"
-        else:
-            risk_category = "Elevated Risk"
-
-        # Background radiation equivalent
-        annual_background_msv = 3.0
-        equivalent_months = (total_effective_dose / annual_background_msv) * 12
-
-        dose_summary = {
-            'total_effective_dose_msv': total_effective_dose,
-            'total_ctdivol_mgy': ctdivol_mgy,
-            'risk_category': risk_category,
-            'equivalent_background_months': equivalent_months,
-            'scan_parameters': {
-                'kvp': kvp,
-                'ctdivol_mgy': ctdivol_mgy,
-                'num_slices': num_slices,
-                'slice_thickness_mm': slice_thickness
-            },
-            'organ_doses': organ_doses
-        }
-
-        print(f"\n{'='*70}")
-        print("DOSE ESTIMATION RESULTS")
-        print(f"{'='*70}")
-        print(f"Total Effective Dose: {total_effective_dose:.2f} mSv")
-        print(f"Risk Category: {risk_category}")
-        print(f"Equivalent to {equivalent_months:.1f} months of natural background radiation")
-        print(f"\nTop 5 Organ Doses:")
-        for i, (organ, dose_info) in enumerate(list(organ_doses.items())[:5]):
-            print(f"  {i+1}. {organ}: {dose_info['absorbed_dose_mgy']:.2f} mGy")
-        print(f"{'='*70}\n")
-
-        return dose_summary
-
-    except Exception as e:
-        print(f"[ERROR] Dose prediction failed: {e}")
-        import traceback
-        traceback.print_exc()
-        return None
 
 
 def main():
@@ -315,36 +123,16 @@ def main():
     # NEW: AI Dose Estimation
     if args.with_dose:
         print("\n" + "="*70)
-        print("STEP 6: AI DOSE ESTIMATION")
+        print("STEP 6: AI DOSE ESTIMATION (Using Trained Ensemble Model)")
         print("="*70)
 
-        dose_results = calculate_doses_with_ensemble(
+        dose_results_dict = calculate_organ_doses(
             organ_masks, volume_hu, dicom_slices, args.model_dir
         )
 
-        if dose_results:
-            # Save dose results
-            dose_report_path = os.path.join(args.out, "dose_report.json")
-            with open(dose_report_path, 'w') as f:
-                json.dump(dose_results, f, indent=2)
-            print(f"\n[SAVED] Dose report: {dose_report_path}")
-
-            # Save CSV summary
-            import pandas as pd
-            dose_df = pd.DataFrame([
-                {
-                    'organ': organ,
-                    'volume_cm3': info['volume_cm3'],
-                    'mean_hu': info['mean_hu'],
-                    'absorbed_dose_mgy': info['absorbed_dose_mgy'],
-                    'effective_dose_msv': info['effective_dose_msv'],
-                    'tissue_weight': info['tissue_weight']
-                }
-                for organ, info in dose_results['organ_doses'].items()
-            ])
-            csv_path = os.path.join(args.out, "organ_doses.csv")
-            dose_df.to_csv(csv_path, index=False)
-            print(f"[SAVED] Dose CSV: {csv_path}")
+        if dose_results_dict:
+            # Save results
+            dose_report = save_dose_results(dose_results_dict, args.out)
 
     print("\nDone.")
     print(f"Annotated slices: {slices_dir}")
