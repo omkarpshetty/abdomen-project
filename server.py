@@ -1,0 +1,220 @@
+"""
+Flask backend server for CT Abdomen Organ Annotator with AI Dose Estimation
+
+Provides REST API endpoints for:
+- File upload
+- Processing (segmentation + dose estimation)
+- Results retrieval
+- Image serving
+"""
+from flask import Flask, request, jsonify, send_file, send_from_directory
+from flask_cors import CORS
+import os
+import tempfile
+import shutil
+import subprocess
+import json
+from pathlib import Path
+import uuid
+import threading
+
+app = Flask(__name__, static_folder='frontend/public')
+CORS(app)
+
+# Store processing jobs
+jobs = {}
+
+@app.route('/')
+def index():
+    return send_file('frontend/public/index.html')
+
+@app.route('/<path:path>')
+def serve_static(path):
+    return send_from_directory('frontend/public', path)
+
+@app.route('/api/upload', methods=['POST'])
+def upload():
+    """Upload DICOM files"""
+    if 'files' not in request.files:
+        return jsonify({'error': 'No files provided'}), 400
+
+    files = request.files.getlist('files')
+    if not files:
+        return jsonify({'error': 'No files uploaded'}), 400
+
+    # Create job
+    job_id = str(uuid.uuid4())[:8]
+    temp_dir = tempfile.mkdtemp(prefix=f'ct_dose_{job_id}_')
+    dicom_dir = os.path.join(temp_dir, 'dicoms')
+    os.makedirs(dicom_dir, exist_ok=True)
+
+    # Save files
+    for file in files:
+        if file.filename.endswith('.dcm'):
+            file.save(os.path.join(dicom_dir, file.filename))
+
+    jobs[job_id] = {
+        'status': 'uploaded',
+        'progress': 10,
+        'message': 'Files uploaded successfully',
+        'temp_dir': temp_dir,
+        'dicom_dir': dicom_dir
+    }
+
+    return jsonify({'job_id': job_id, 'files_uploaded': len(files)})
+
+@app.route('/api/process/<job_id>', methods=['POST'])
+def process(job_id):
+    """Start processing"""
+    if job_id not in jobs:
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+    data = request.get_json() or {}
+    with_dose = data.get('with_dose', True)
+
+    job['status'] = 'processing'
+    job['progress'] = 20
+    job['message'] = 'Starting organ segmentation and AI dose estimation...'
+
+    # Run processing in background
+    thread = threading.Thread(target=run_processing, args=(job_id, with_dose))
+    thread.daemon = True
+    thread.start()
+
+    return jsonify({'status': 'started'})
+
+def run_processing(job_id, with_dose):
+    """Run the ai_dose_system.py processing"""
+    job = jobs[job_id]
+    output_dir = os.path.join(job['temp_dir'], 'output')
+
+    try:
+        # Update status
+        job['progress'] = 30
+        job['message'] = 'Running TotalSegmentator and AI dose prediction...'
+
+        # Run ai_dose_system.py
+        cmd = [
+            'python', 'ai_dose_system.py',
+            '--dicom-dir', job['dicom_dir'],
+            '--output', output_dir,
+            '--fast'
+        ]
+
+        result = subprocess.run(cmd, capture_output=True, text=True)
+
+        if result.returncode != 0:
+            job['status'] = 'failed'
+            job['message'] = f'Processing failed: {result.stderr}'
+            return
+
+        job['progress'] = 100
+        job['status'] = 'completed'
+        job['message'] = 'Processing complete'
+        job['output_dir'] = output_dir
+
+        # Load results
+        load_job_results(job_id)
+
+    except Exception as e:
+        job['status'] = 'failed'
+        job['message'] = str(e)
+
+def load_job_results(job_id):
+    """Load results from output directory"""
+    job = jobs[job_id]
+    output_dir = job['output_dir']
+
+    # Load dose report if exists
+    dose_report_path = os.path.join(output_dir, 'dose_report.json')
+    if os.path.exists(dose_report_path):
+        with open(dose_report_path) as f:
+            job['dose_summary'] = json.load(f)
+
+    # Get annotated images
+    slices_dir = os.path.join(output_dir, 'annotated_slices')
+    if os.path.exists(slices_dir):
+        images = sorted([f for f in os.listdir(slices_dir) if f.endswith('.png')])
+        job['images'] = images
+        job['slices_dir'] = slices_dir
+
+    # Organ colors from color_map
+    try:
+        from color_map import ORGAN_COLORS
+        job['organ_colors'] = {k: v['hex'] for k, v in ORGAN_COLORS.items()}
+    except:
+        job['organ_colors'] = {}
+
+@app.route('/api/status/<job_id>')
+def status(job_id):
+    """Get job status"""
+    if job_id not in jobs:
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+    return jsonify({
+        'job_id': job_id,
+        'status': job['status'],
+        'progress': job['progress'],
+        'message': job['message']
+    })
+
+@app.route('/api/results/<job_id>')
+def results(job_id):
+    """Get processing results"""
+    if job_id not in jobs:
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+
+    if job['status'] != 'completed':
+        return jsonify({'error': 'Job not completed'}), 400
+
+    return jsonify({
+        'dose_summary': job.get('dose_summary'),
+        'organ_colors': job.get('organ_colors')
+    })
+
+@app.route('/api/images/<job_id>')
+def images(job_id):
+    """Get list of annotated images"""
+    if job_id not in jobs:
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+    return jsonify({'files': job.get('images', [])})
+
+@app.route('/api/image/<job_id>/<filename>')
+def serve_image(job_id, filename):
+    """Serve an annotated image"""
+    if job_id not in jobs:
+        return jsonify({'error': 'Job not found'}), 404
+
+    job = jobs[job_id]
+    if 'slices_dir' in job and filename in job.get('images', []):
+        return send_file(os.path.join(job['slices_dir'], filename))
+
+    return jsonify({'error': 'Image not found'}), 404
+
+@app.route('/api/cleanup/<job_id>', methods=['DELETE'])
+def cleanup(job_id):
+    """Clean up job files"""
+    if job_id in jobs:
+        job = jobs[job_id]
+        if 'temp_dir' in job:
+            shutil.rmtree(job['temp_dir'], ignore_errors=True)
+        del jobs[job_id]
+
+    return jsonify({'status': 'deleted'})
+
+if __name__ == '__main__':
+    print("="*70)
+    print("CT ABDOMEN ORGAN ANNOTATOR WITH AI DOSE ESTIMATION")
+    print("="*70)
+    print("\nStarting server...")
+    print("Open your browser and go to: http://localhost:5000")
+    print("\nPress Ctrl+C to stop")
+    print("="*70 + "\n")
+
+    app.run(host='0.0.0.0', port=5000, debug=True, threaded=True)
