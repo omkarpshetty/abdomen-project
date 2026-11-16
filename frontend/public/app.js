@@ -156,15 +156,9 @@ function displayResults(results, images, jobId) {
     document.getElementById('processingSection').style.display = 'none';
     document.getElementById('resultsSection').style.display = 'block';
 
-    // Display dose summary
-    if (results.dose_summary) {
+    // Display organ-specific doses ONLY
+    if (results.dose_summary && results.dose_summary.organ_doses) {
         const ds = results.dose_summary;
-        document.getElementById('totalDose').textContent = ds.total_effective_dose_msv.toFixed(2) + ' mSv';
-        document.getElementById('ctdiValue').textContent = ds.total_ctdivol_mgy.toFixed(2) + ' mGy';
-        document.getElementById('riskCategory').textContent = ds.risk_category;
-        document.getElementById('backgroundEq').textContent = ds.equivalent_background_months.toFixed(1) + ' months';
-
-        // Populate organ doses table
         const tbody = document.getElementById('organDosesTable').querySelector('tbody');
         tbody.innerHTML = '';
 

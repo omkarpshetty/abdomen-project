@@ -148,11 +148,60 @@ def load_job_results(job_id):
     job = jobs[job_id]
     output_dir = job['output_dir']
 
-    # Load dose report if exists
+    # Load dose report if exists (JSON format from main.py --with-dose)
     dose_report_path = os.path.join(output_dir, 'dose_report.json')
+    dose_summary = None
+
     if os.path.exists(dose_report_path):
-        with open(dose_report_path) as f:
-            job['dose_summary'] = json.load(f)
+        try:
+            with open(dose_report_path) as f:
+                dose_summary = json.load(f)
+        except:
+            pass
+
+    # If no dose_report.json, try parsing dose results from CSV
+    if not dose_summary:
+        organ_doses_csv = os.path.join(output_dir, 'organ_doses.csv')
+        if os.path.exists(organ_doses_csv):
+            try:
+                import pandas as pd
+                df = pd.read_csv(organ_doses_csv)
+
+                organ_doses = {}
+                for _, row in df.iterrows():
+                    organ_name = row['organ']
+                    organ_doses[organ_name] = {
+                        'volume_cm3': float(row['volume_cm3']),
+                        'absorbed_dose_mgy': float(row['absorbed_dose_mgy']),
+                        'effective_dose_msv': float(row['effective_dose_msv']),
+                        'mean_hu': float(row['mean_hu'])
+                    }
+
+                total_dose = df['effective_dose_msv'].sum()
+                total_ctdi = df['absorbed_dose_mgy'].sum()
+
+                # Determine risk category
+                if total_dose < 1.0:
+                    risk = "Minimal Risk"
+                elif total_dose < 10.0:
+                    risk = "Low Risk"
+                elif total_dose < 50.0:
+                    risk = "Moderate Risk"
+                else:
+                    risk = "Elevated Risk"
+
+                dose_summary = {
+                    'total_effective_dose_msv': total_dose,
+                    'total_ctdivol_mgy': total_ctdi,
+                    'risk_category': risk,
+                    'equivalent_background_months': (total_dose / 3.0) * 12,
+                    'organ_doses': organ_doses
+                }
+            except:
+                pass
+
+    if dose_summary:
+        job['dose_summary'] = dose_summary
 
     # Get annotated images
     slices_dir = os.path.join(output_dir, 'annotated_slices')
